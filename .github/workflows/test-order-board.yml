@@ -1,0 +1,49 @@
+name: Test Order Board
+
+on:
+  pull_request:
+    branches: [desktop-windows, main]
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: test-root-password
+          MYSQL_ROOT_HOST: '%'
+          MYSQL_DATABASE: order_test
+        ports:
+          - 3306:3306
+        options: --health-cmd="mysqladmin ping -h localhost" --health-interval=10s --health-timeout=5s --health-retries=15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Build frontend
+        working-directory: frontend
+        run: npm ci && npm run build
+      - name: PHP lint
+        run: |
+          php -v
+          php -m | grep -i pdo_mysql
+          find backend -name '*.php' -print0 | xargs -0 -n1 php -l
+      - name: Set up isolated test database
+        env:
+          MYSQL_PWD: test-root-password
+        run: |
+          mysql -h127.0.0.1 -uroot order_test < tests/legacy-schema.sql
+          mysql -h127.0.0.1 -uroot order_test < database/001_order_accounts.sql
+          printf '%s\n' "<?php return ['host'=>'127.0.0.1','database'=>'order_test','username'=>'root','password'=>'test-root-password'];" > backend/config.php
+          printf '%s\n' 'admin-test-password' | php backend/create-admin.php admin 'Admin Test'
+      - name: Test authorization and order activity
+        run: |
+          php -S 127.0.0.1:8123 > /tmp/order-php.log 2>&1 &
+          trap 'kill $! || true; cat /tmp/order-php.log' EXIT
+          for i in $(seq 1 20); do curl -fsS 'http://127.0.0.1:8123/backend/api.php?path=/health' && break; sleep 1; done
+          node tests/account-flow.mjs
